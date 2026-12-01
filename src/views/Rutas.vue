@@ -16,49 +16,95 @@ const showReportsLayer = ref(true);
 const focusedIncident = ref(null);
 
 const LIMA_PLACES = [
-  { keys: ['san isidro', 'upc san isidro'], lat: -12.0864, lng: -77.0321 },
-  { keys: ['salaverry'], lat: -12.0945, lng: -77.0480 },
-  { keys: ['monterrico', 'upc monterrico', 'surco'], lat: -12.1041, lng: -76.9632 },
-  { keys: ['javier prado'], lat: -12.0905, lng: -77.0223 },
-  { keys: ['kennedy', 'miraflores'], lat: -12.1218, lng: -77.0298 },
-  { keys: ['larcomar'], lat: -12.1325, lng: -77.0305 },
-  { keys: ['lince'], lat: -12.0837, lng: -77.0365 },
-  { keys: ['jesus maria', 'jesús maría'], lat: -12.0752, lng: -77.0468 },
-  { keys: ['san borja'], lat: -12.0982, lng: -77.0022 },
-  { keys: ['barranco'], lat: -12.1489, lng: -77.0217 },
-  { keys: ['magdalena'], lat: -12.0906, lng: -77.0715 },
-  { keys: ['pueblo libre'], lat: -12.0758, lng: -77.0628 },
-  { keys: ['lima centro', 'cercado', 'plaza'], lat: -12.0464, lng: -77.0428 },
-  { keys: ['los olivos'], lat: -11.9912, lng: -77.0706 },
-  { keys: ['comas', 'tupac amaru', 'túpac amaru'], lat: -11.9367, lng: -77.0486 },
-  { keys: ['san martin', 'san martín'], lat: -12.0125, lng: -77.0653 },
-  { keys: ['callao'], lat: -12.0566, lng: -77.1181 },
-  { keys: ['villa el salvador'], lat: -12.2127, lng: -76.9425 },
+  { keys: ['upc san isidro', 'campus san isidro', 'san isidro'], lat: -12.0864, lng: -77.0321, label: 'UPC Campus San Isidro' },
+  { keys: ['salaverry'], lat: -12.0945, lng: -77.0480, label: 'Av. Salaverry cdra. 24' },
+  { keys: ['upc monterrico', 'monterrico', 'surco'], lat: -12.1041, lng: -76.9632, label: 'UPC Campus Monterrico, Surco' },
+  { keys: ['javier prado'], lat: -12.0905, lng: -77.0223, label: 'Av. Javier Prado Este / San Isidro' },
+  { keys: ['parque kennedy', 'kennedy', 'miraflores'], lat: -12.1218, lng: -77.0298, label: 'Parque Kennedy, Miraflores' },
+  { keys: ['larcomar'], lat: -12.1325, lng: -77.0305, label: 'Centro Comercial Larcomar' },
+  { keys: ['lince'], lat: -12.0837, lng: -77.0365, label: 'Lince, Lima' },
+  { keys: ['jesus maria', 'jesús maría'], lat: -12.0752, lng: -77.0468, label: 'Jesús María, Lima' },
+  { keys: ['san borja'], lat: -12.0982, lng: -77.0022, label: 'San Borja, Lima' },
+  { keys: ['barranco'], lat: -12.1489, lng: -77.0217, label: 'Barranco, Lima' },
+  { keys: ['magdalena'], lat: -12.0906, lng: -77.0715, label: 'Magdalena del Mar, Lima' },
+  { keys: ['pueblo libre'], lat: -12.0758, lng: -77.0628, label: 'Pueblo Libre, Lima' },
+  { keys: ['lima centro', 'cercado de lima', 'plaza mayor', 'plaza de armas', 'plaza san martin'], lat: -12.0464, lng: -77.0428, label: 'Centro de Lima' },
+  { keys: ['los olivos'], lat: -11.9912, lng: -77.0706, label: 'Los Olivos, Lima' },
+  { keys: ['comas', 'tupac amaru', 'túpac amaru'], lat: -11.9367, lng: -77.0486, label: 'Comas, Lima' },
+  { keys: ['san martin de porres', 'san martín de porres'], lat: -12.0125, lng: -77.0653, label: 'San Martín de Porres, Lima' },
+  { keys: ['callao'], lat: -12.0566, lng: -77.1181, label: 'Callao' },
+  { keys: ['villa el salvador'], lat: -12.2127, lng: -76.9425, label: 'Villa El Salvador, Lima' },
 ];
 
+function parseExplicitCoords(text) {
+  const match = (text || '').match(/(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/);
+  if (!match) return null;
+  const lat = parseFloat(match[1]);
+  const lng = parseFloat(match[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
 async function resolvePlaceCoords(placeName, currentPoint) {
-  const normalized = (placeName || '').toLowerCase();
-  const presetMatch = LIMA_PLACES.find((p) => p.keys.some((k) => normalized.includes(k)));
-  if (presetMatch) {
-    return { ...currentPoint, lat: presetMatch.lat, lng: presetMatch.lng };
+  const raw = (placeName || '').trim();
+  if (!raw) return { found: false, point: { ...currentPoint } };
+
+  // Si el usuario fijó el punto haciendo clic en el mapa o ingresó coordenadas directas
+  if (currentPoint && raw === currentPoint.name && Number.isFinite(currentPoint.lat) && Number.isFinite(currentPoint.lng)) {
+    return { found: true, point: { ...currentPoint } };
   }
+  const explicit = parseExplicitCoords(raw);
+  if (explicit) {
+    return { found: true, point: { ...explicit, name: raw } };
+  }
+
+  const normalized = raw.toLowerCase();
+  const hasStreetNumber = /\d{2,}/.test(raw) || /\b(av\.?|jr\.?|calle|pasaje|ca\.?|mz\.?|urb\.?)\b/i.test(raw);
+  const presetMatch = LIMA_PLACES.find((p) => p.keys.some((k) => normalized.includes(k)));
+
+  // Para nombres conocidos cortos/presets sin numeración específica, usar coordenada exacta directa
+  if (presetMatch && !hasStreetNumber) {
+    return {
+      found: true,
+      point: { lat: presetMatch.lat, lng: presetMatch.lng, name: raw }
+    };
+  }
+
+  // Geocodificar direcciones específicas dentro de Lima Metropolitana (timeout 4.5 s)
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
   try {
-    const q = encodeURIComponent(`${placeName}, Lima, Peru`);
-    const resp = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${q}`);
+    const q = encodeURIComponent(`${raw}, Lima, Peru`);
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=pe&viewbox=-77.22,-11.75,-76.78,-12.35&q=${q}`;
+    const resp = await fetch(url, { signal: controller.signal });
     if (resp.ok) {
       const results = await resp.json();
       if (Array.isArray(results) && results.length > 0) {
+        const shortLabel = (results[0].display_name || raw).split(',').slice(0, 3).join(',').trim();
         return {
-          ...currentPoint,
-          lat: parseFloat(results[0].lat),
-          lng: parseFloat(results[0].lon),
+          found: true,
+          point: {
+            lat: parseFloat(results[0].lat),
+            lng: parseFloat(results[0].lon),
+            name: shortLabel || raw
+          }
         };
       }
     }
   } catch (err) {
     console.warn('Geocoding fallback:', err);
+  } finally {
+    clearTimeout(timer);
   }
-  return { ...currentPoint };
+
+  if (presetMatch) {
+    return {
+      found: true,
+      point: { lat: presetMatch.lat, lng: presetMatch.lng, name: raw }
+    };
+  }
+
+  return { found: false, point: { ...currentPoint } };
 }
 
 function toggleReportsLayer() {
@@ -90,6 +136,8 @@ const routePresets = [
 const selectedPresetIndex = ref(0);
 const origin = ref({ ...routePresets[0].origin });
 const destination = ref({ ...routePresets[0].destination });
+const originText = ref(routePresets[0].origin.name);
+const destinationText = ref(routePresets[0].destination.name);
 const selectionMode = ref('destination'); // 'destination' | 'origin'
 
 const travelMode = ref('walking'); // walking | cycling | driving
@@ -97,6 +145,7 @@ const activeRouteType = ref('safe'); // 'safe' | 'alternative'
 const isCalculated = ref(true);
 const isCalculating = ref(false);
 const isNavigating = ref(false);
+let notifyOnNextRoute = false;
 
 const routeMetrics = ref({
   distanceKm: '2.5',
@@ -110,8 +159,11 @@ function applyPreset(index) {
   const p = routePresets[index];
   origin.value = { ...p.origin };
   destination.value = { ...p.destination };
+  originText.value = p.origin.name;
+  destinationText.value = p.destination.name;
   isNavigating.value = false;
   activeRouteType.value = 'safe';
+  notifyOnNextRoute = false;
   toast.add({
     severity: 'info',
     summary: 'Recorrido Configurado',
@@ -122,13 +174,16 @@ function applyPreset(index) {
 
 function handlePointSelected(coords) {
   isNavigating.value = false;
+  notifyOnNextRoute = false;
   if (selectionMode.value === 'destination') {
     selectedPresetIndex.value = -1;
+    const label = `Destino: [${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}]`;
     destination.value = {
       lat: coords.lat,
       lng: coords.lng,
-      name: `Destino: [${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}]`
+      name: label
     };
+    destinationText.value = label;
     toast.add({
       severity: 'info',
       summary: 'Destino Actualizado',
@@ -137,11 +192,13 @@ function handlePointSelected(coords) {
     });
   } else {
     selectedPresetIndex.value = -1;
+    const label = `Origen: [${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}]`;
     origin.value = {
       lat: coords.lat,
       lng: coords.lng,
-      name: `Origen: [${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}]`
+      name: label
     };
+    originText.value = label;
     toast.add({
       severity: 'info',
       summary: 'Origen Actualizado',
@@ -154,9 +211,6 @@ function handlePointSelected(coords) {
 function setTravelMode(mode) {
   travelMode.value = mode;
   isNavigating.value = false;
-  // Forzar recálculo reactivo
-  origin.value = { ...origin.value };
-  destination.value = { ...destination.value };
   const modeLabel = mode === 'walking' ? 'a pie' : mode === 'cycling' ? 'en bicicleta' : 'en vehículo';
   toast.add({
     severity: 'info',
@@ -168,7 +222,19 @@ function setTravelMode(mode) {
 
 function handleRouteCalculated(data) {
   routeMetrics.value = data;
+  isCalculated.value = true;
   isCalculating.value = false;
+  if (notifyOnNextRoute) {
+    notifyOnNextRoute = false;
+    toast.add({
+      severity: data.source === 'fallback' ? 'info' : 'success',
+      summary: data.source === 'fallback' ? 'Ruta Estimada Trazada' : 'Ruta Segura IA Optimizada',
+      detail: data.source === 'fallback'
+        ? `Ruta esquivando zonas críticas trazada (${data.distanceKm} km, ${data.durationMin} min).`
+        : `Trazado real por calles iluminadas calculado (${data.distanceKm} km, ${data.durationMin} min).`,
+      life: 3200
+    });
+  }
 }
 
 async function calculateRoute() {
@@ -176,20 +242,64 @@ async function calculateRoute() {
   isNavigating.value = false;
   focusedIncident.value = null;
   activeRouteType.value = 'safe';
+  selectedPresetIndex.value = -1;
 
-  const [resolvedOrigin, resolvedDest] = await Promise.all([
-    resolvePlaceCoords(origin.value.name, origin.value),
-    resolvePlaceCoords(destination.value.name, destination.value),
-  ]);
+  try {
+    const [origRes, destRes] = await Promise.all([
+      resolvePlaceCoords(originText.value, origin.value),
+      resolvePlaceCoords(destinationText.value, destination.value),
+    ]);
 
-  origin.value = resolvedOrigin;
-  destination.value = resolvedDest;
-  toast.add({
-    severity: 'success',
-    summary: 'Ruta Segura IA Optimizada',
-    detail: 'Trazado real por calles iluminadas calculado exitosamente.',
-    life: 3000
-  });
+    if (!origRes.found) {
+      toast.add({
+        severity: 'warn',
+        summary: 'Origen no encontrado',
+        detail: 'No ubicamos esa dirección de origen en Lima. Agrega el distrito o haz clic en el mapa.',
+        life: 3500
+      });
+      isCalculating.value = false;
+      return;
+    }
+
+    if (!destRes.found) {
+      toast.add({
+        severity: 'warn',
+        summary: 'Destino no encontrado',
+        detail: 'No ubicamos ese destino en Lima. Prueba agregando el distrito o haz clic en el mapa.',
+        life: 3500
+      });
+      isCalculating.value = false;
+      return;
+    }
+
+    const sameCoords =
+      Math.abs(origin.value.lat - origRes.point.lat) < 1e-6 &&
+      Math.abs(origin.value.lng - origRes.point.lng) < 1e-6 &&
+      Math.abs(destination.value.lat - destRes.point.lat) < 1e-6 &&
+      Math.abs(destination.value.lng - destRes.point.lng) < 1e-6;
+
+    notifyOnNextRoute = true;
+    origin.value = { ...origRes.point };
+    destination.value = { ...destRes.point };
+    if (origRes.point.name) originText.value = origRes.point.name;
+    if (destRes.point.name) destinationText.value = destRes.point.name;
+
+    if (sameCoords) {
+      // Si las coordenadas ya estaban asignadas, forzar notificación inmediata
+      notifyOnNextRoute = false;
+      isCalculating.value = false;
+      toast.add({
+        severity: 'success',
+        summary: 'Ruta Segura IA Optimizada',
+        detail: `Recorrido actualizado (${routeMetrics.value.distanceKm} km, ${routeMetrics.value.durationMin} min).`,
+        life: 3000
+      });
+    }
+  } catch (err) {
+    console.error('Error al calcular ruta:', err);
+    isCalculating.value = false;
+    notifyOnNextRoute = false;
+  }
 }
 
 function toggleRouteAlternative() {
@@ -243,8 +353,12 @@ function handleStopNavigation() {
 onMounted(async () => {
   trackExposure('EXP-02');
   if (typeof route.query?.q === 'string' && route.query.q.trim()) {
-    destination.value.name = route.query.q.trim();
-    destination.value = await resolvePlaceCoords(destination.value.name, destination.value);
+    destinationText.value = route.query.q.trim();
+    const res = await resolvePlaceCoords(destinationText.value, destination.value);
+    if (res.found) {
+      destination.value = res.point;
+      destinationText.value = res.point.name;
+    }
   }
   if (route.query?.focusLat && route.query?.focusLng) {
     focusedIncident.value = {
@@ -330,10 +444,11 @@ onMounted(async () => {
             <div class="input-icon-box">
               <i class="pi pi-map-marker text-teal-600 mr-2"></i>
               <input
-                v-model="origin.name"
+                v-model="originText"
                 type="text"
                 class="clean-input"
                 placeholder="Ingresa dirección o campus de origen..."
+                @keyup.enter="calculateRoute"
               />
             </div>
           </div>
@@ -343,10 +458,11 @@ onMounted(async () => {
             <div class="input-icon-box">
               <i class="pi pi-flag text-rose-600 mr-2"></i>
               <input
-                v-model="destination.name"
+                v-model="destinationText"
                 type="text"
                 class="clean-input"
-                placeholder="Ingresa dirección de destino..."
+                placeholder="Ingresa dirección de destino (ej. Av. Salaverry 2400, Lince)..."
+                @keyup.enter="calculateRoute"
               />
             </div>
           </div>

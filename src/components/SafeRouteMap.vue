@@ -54,6 +54,7 @@ let navigationMarker = null;
 let navigationInterval = null;
 let currentWaypointIndex = 0;
 let currentStreetCoords = [];
+let renderSeq = 0;
 
 // Zonas de Riesgo reales en Lima (Polígonos y círculos con detalles)
 const riskZonesData = [
@@ -120,18 +121,6 @@ const incidentsData = [
   }
 ];
 
-// Fallback street path in case OSRM is offline
-const fallbackSafeRoute = [
-  [-12.0864, -77.0321],
-  [-12.0870, -77.0325],
-  [-12.0885, -77.0340],
-  [-12.0898, -77.0360],
-  [-12.0910, -77.0385],
-  [-12.0925, -77.0410],
-  [-12.0935, -77.0445],
-  [-12.0945, -77.0480]
-];
-
 // Distancia aproximada en metros entre dos coordenadas (Haversine)
 function distanceMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000;
@@ -188,67 +177,233 @@ function computeModeDuration(distanceM, mode) {
   return Math.max(60, Math.round(distanceM / 8.88));
 }
 
-// Fetch Real Street Routes avoiding HIGH_RISK zones
-async function fetchOsrmRoute(origin, dest, mode = 'walking') {
-  const serviceEndpoint = mode === 'walking'
-    ? 'https://routing.openstreetmap.de/routed-foot/route/v1/driving'
-    : mode === 'cycling'
-      ? 'https://routing.openstreetmap.de/routed-bike/route/v1/driving'
-      : 'https://routing.openstreetmap.de/routed-car/route/v1/driving';
+async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  const fallbackEndpoint = `https://router.project-osrm.org/route/v1/${mode === 'driving' ? 'driving' : 'foot'}`;
+// Decodifica polyline de Valhalla (precisión 6) o Google (precisión 5)
+function decodePolyline(encoded, precision = 6) {
+  const factor = Math.pow(10, precision);
+  const coords = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
 
-  async function queryOsrm(waypoints) {
-    const coordStr = waypoints.map((w) => `${w.lng},${w.lat}`).join(';');
-    const urls = [
-      `${serviceEndpoint}/${coordStr}?overview=full&geometries=geojson&alternatives=true`,
-      `${fallbackEndpoint}/${coordStr}?overview=full&geometries=geojson&alternatives=true`
-    ];
-    for (const url of urls) {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (data.code === 'Ok' && Array.isArray(data.routes) && data.routes.length > 0) {
-          return data.routes.map((r) => {
-            const coords = r.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-            return {
-              coords,
-              distance: r.distance,
-              risk: evaluateRouteRisk(coords)
-            };
-          });
-        }
-      } catch (err) {
-        // intentar siguiente endpoint
-      }
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+
+    shift = 0;
+    result = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+
+    coords.push([lat / factor, lng / factor]);
+  }
+  return coords;
+}
+
+// Construye polígonos de exclusión alrededor de zonas HIGH_RISK que no contengan A o B
+function buildRiskExclusionPolygons(origin, dest) {
+  const polygons = [];
+  for (const zone of riskZonesData) {
+    if (zone.type !== 'HIGH_RISK') continue;
+    const origDist = distanceMeters(origin.lat, origin.lng, zone.lat, zone.lng);
+    const destDist = distanceMeters(dest.lat, dest.lng, zone.lat, zone.lng);
+    const bufferM = zone.radius + 45;
+    if (origDist <= bufferM || destDist <= bufferM) continue;
+
+    const ring = [];
+    const latRadius = bufferM / 111320;
+    const lngRadius = bufferM / (111320 * Math.cos((zone.lat * Math.PI) / 180));
+    const steps = 12;
+    for (let i = 0; i <= steps; i++) {
+      const angle = (2 * Math.PI * i) / steps;
+      ring.push([
+        Number((zone.lng + lngRadius * Math.cos(angle)).toFixed(6)),
+        Number((zone.lat + latRadius * Math.sin(angle)).toFixed(6))
+      ]);
     }
-    return [];
+    polygons.push(ring);
+  }
+  return polygons;
+}
+
+function parseValhallaTrip(trip) {
+  if (!trip || !Array.isArray(trip.legs) || trip.legs.length === 0) return null;
+  const coords = [];
+  for (const leg of trip.legs) {
+    if (!leg.shape) continue;
+    const decoded = decodePolyline(leg.shape, 6);
+    if (coords.length > 0 && decoded.length > 0) decoded.shift();
+    coords.push(...decoded);
+  }
+  if (coords.length < 2) return null;
+  return {
+    coords,
+    distance: (trip.summary?.length || 0) * 1000,
+    risk: evaluateRouteRisk(coords)
+  };
+}
+
+async function queryValhalla(waypoints, mode, excludePolygons = []) {
+  const costing = mode === 'walking' ? 'pedestrian' : mode === 'cycling' ? 'bicycle' : 'auto';
+  const payload = {
+    locations: waypoints.map((w) => ({ lat: w.lat, lon: w.lng })),
+    costing,
+    alternates: excludePolygons.length > 0 ? 1 : 2
+  };
+  if (excludePolygons.length > 0) {
+    payload.exclude_polygons = excludePolygons;
   }
 
-  const directRoutes = await queryOsrm([origin, dest]);
-  if (directRoutes.length > 0) {
-    let candidates = [...directRoutes];
+  const url = `https://valhalla1.openstreetmap.de/route?json=${encodeURIComponent(JSON.stringify(payload))}`;
+  const data = await fetchJsonWithTimeout(url, 5000);
+  if (!data || !data.trip) return [];
 
-    // Si las rutas directas cruzan una zona roja, calcular desvíos por calles seguras
-    const bestDirect = [...candidates].sort((a, b) => a.risk.penalty - b.risk.penalty)[0];
-    if (bestDirect.risk.touchedHighRisk) {
+  const parsed = [];
+  const primary = parseValhallaTrip(data.trip);
+  if (primary) parsed.push(primary);
+  if (Array.isArray(data.alternates)) {
+    for (const alt of data.alternates) {
+      const altParsed = parseValhallaTrip(alt?.trip);
+      if (altParsed) parsed.push(altParsed);
+    }
+  }
+  return parsed;
+}
+
+// Muestrea una línea recta A->B y genera desvío geométrico alrededor de zonas críticas si está offline
+function buildDynamicFallbackRoute(origin, dest, mode) {
+  const lineSamples = [];
+  const sampleCount = 24;
+  for (let i = 0; i <= sampleCount; i++) {
+    const t = i / sampleCount;
+    lineSamples.push([
+      origin.lat + (dest.lat - origin.lat) * t,
+      origin.lng + (dest.lng - origin.lng) * t
+    ]);
+  }
+
+  const blockingZone = riskZonesData.find(
+    (z) =>
+      z.type === 'HIGH_RISK' &&
+      lineSamples.some(([lat, lng]) => distanceMeters(lat, lng, z.lat, z.lng) <= z.radius + 50)
+  );
+
+  let safeWaypoints = [{ lat: origin.lat, lng: origin.lng }, { lat: dest.lat, lng: dest.lng }];
+  if (blockingZone) {
+    const offsetDeg = (blockingZone.radius + 140) / 111320;
+    const north = [origin, { lat: blockingZone.lat + offsetDeg, lng: blockingZone.lng }, dest];
+    const south = [origin, { lat: blockingZone.lat - offsetDeg, lng: blockingZone.lng }, dest];
+    const scoreSide = (pts) => evaluateRouteRisk(pts.map((p) => [p.lat, p.lng])).penalty;
+    safeWaypoints = scoreSide(north) <= scoreSide(south) ? north : south;
+  }
+
+  const safePath = [];
+  for (let i = 0; i < safeWaypoints.length - 1; i++) {
+    const p1 = safeWaypoints[i];
+    const p2 = safeWaypoints[i + 1];
+    safePath.push([p1.lat, p1.lng]);
+    // Tramo intermedio tipo malla urbana para reflejar giro de calle
+    safePath.push([p1.lat + (p2.lat - p1.lat) * 0.52, p1.lng + (p2.lng - p1.lng) * 0.44]);
+  }
+  safePath.push([dest.lat, dest.lng]);
+
+  const altPath = [
+    [origin.lat, origin.lng],
+    [(origin.lat + dest.lat) / 2 + 0.0014, (origin.lng + dest.lng) / 2 - 0.0011],
+    [dest.lat, dest.lng]
+  ];
+
+  let totalMeters = 0;
+  for (let i = 0; i < safePath.length - 1; i++) {
+    totalMeters += distanceMeters(safePath[i][0], safePath[i][1], safePath[i + 1][0], safePath[i + 1][1]);
+  }
+  totalMeters = Math.max(250, totalMeters * 1.18);
+
+  const safeRisk = evaluateRouteRisk(safePath);
+  return {
+    safePath,
+    altPath,
+    distanceMeters: totalMeters,
+    durationSeconds: computeModeDuration(totalMeters, mode),
+    safetyScore: safeRisk.touchedHighRisk ? 74 : Math.max(82, 95 - safeRisk.touchedCount * 4),
+    zonesAvoided: Math.max(1, riskZonesData.length - safeRisk.touchedCount),
+    source: 'fallback'
+  };
+}
+
+// Fetch Real Street Routes avoiding HIGH_RISK zones (Valhalla primary + OSRM backup + dynamic A->B fallback)
+async function fetchStreetRoute(origin, dest, mode = 'walking') {
+  const candidates = [];
+  const exclusionPolygons = buildRiskExclusionPolygons(origin, dest);
+
+  // 1. Valhalla (primario: rápido en Lima y con exclusión nativa de zonas rojas)
+  const valhallaSafe = exclusionPolygons.length > 0
+    ? await queryValhalla([origin, dest], mode, exclusionPolygons)
+    : [];
+  const valhallaDirect = await queryValhalla([origin, dest], mode, []);
+  candidates.push(...valhallaSafe, ...valhallaDirect);
+
+  // 2. Backup OSRM con timeout corto (3.5 s) solo si Valhalla no respondió
+  if (candidates.length === 0) {
+    const profile = mode === 'walking' ? 'foot' : mode === 'cycling' ? 'bike' : 'car';
+    const osrmProfile = mode === 'driving' ? 'driving' : 'foot';
+    const coordStr = `${origin.lng},${origin.lat};${dest.lng},${dest.lat}`;
+    const osrmUrls = [
+      `https://routing.openstreetmap.de/routed-${profile}/route/v1/driving/${coordStr}?overview=full&geometries=geojson&alternatives=true`,
+      `https://router.project-osrm.org/route/v1/${osrmProfile}/${coordStr}?overview=full&geometries=geojson&alternatives=true`
+    ];
+    const responses = await Promise.all(osrmUrls.map((u) => fetchJsonWithTimeout(u, 3500)));
+    for (const data of responses) {
+      if (data && data.code === 'Ok' && Array.isArray(data.routes)) {
+        for (const r of data.routes) {
+          const coords = r.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+          candidates.push({ coords, distance: r.distance, risk: evaluateRouteRisk(coords) });
+        }
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    const best = [...candidates].sort((a, b) => a.risk.penalty - b.risk.penalty || a.distance - b.distance)[0];
+    if (best.risk.touchedHighRisk) {
       const blockingZone = riskZonesData.find(
         (z) =>
           z.type === 'HIGH_RISK' &&
-          bestDirect.coords.some(([lat, lng]) => distanceMeters(lat, lng, z.lat, z.lng) <= z.radius + 35)
+          best.coords.some(([lat, lng]) => distanceMeters(lat, lng, z.lat, z.lng) <= z.radius + 35)
       );
-
       if (blockingZone) {
         const bypassPoints = buildBypassCandidates(origin, dest, blockingZone);
         const bypassResults = await Promise.all(
-          bypassPoints.map((wp) => queryOsrm([origin, wp, dest]))
+          bypassPoints.map((wp) => queryValhalla([origin, wp, dest], mode, []))
         );
         candidates.push(...bypassResults.flat());
       }
     }
 
-    // Ordenar candidatas priorizando evitar zonas de riesgo (luego menor distancia)
     const sortedBySafety = [...candidates].sort((a, b) => {
       if (a.risk.penalty !== b.risk.penalty) return a.risk.penalty - b.risk.penalty;
       return a.distance - b.distance;
@@ -256,7 +411,7 @@ async function fetchOsrmRoute(origin, dest, mode = 'walking') {
 
     const safest = sortedBySafety[0];
     const alternative =
-      directRoutes.find((r) => r.coords !== safest.coords) ||
+      valhallaDirect.find((r) => Math.abs(r.distance - safest.distance) > 15 || r.risk.penalty !== safest.risk.penalty) ||
       sortedBySafety[1] ||
       { coords: generateAlternativePath(safest.coords), distance: safest.distance };
 
@@ -271,33 +426,25 @@ async function fetchOsrmRoute(origin, dest, mode = 'walking') {
       distanceMeters: safest.distance,
       durationSeconds: computeModeDuration(safest.distance, mode),
       safetyScore,
-      zonesAvoided
+      zonesAvoided,
+      source: 'valhalla'
     };
   }
 
-  // Fallback si la red está offline
-  const dist = 2450;
-  return {
-    safePath: fallbackSafeRoute,
-    altPath: generateAlternativePath(fallbackSafeRoute),
-    distanceMeters: dist,
-    durationSeconds: computeModeDuration(dist, mode),
-    safetyScore: 94,
-    zonesAvoided: 2
-  };
+  return buildDynamicFallbackRoute(origin, dest, mode);
 }
 
-// Generar ruta alternativa por calles paralelas si OSRM no devuelve ruta alternativa
+// Generar ruta alternativa por calles paralelas si el motor no devuelve alternativa distinta
 function generateAlternativePath(primaryCoords) {
   return primaryCoords.map(([lat, lng], idx) => {
     if (idx === 0 || idx === primaryCoords.length - 1) return [lat, lng];
-    // Offset leve hacia vía paralela
     return [lat + 0.0018, lng + 0.0012];
   });
 }
 
 async function renderRealStreetRoute() {
   if (!map || !props.origin || !props.destination) return;
+  const seq = ++renderSeq;
 
   safeRouteGroup.clearLayers();
   altRouteGroup.clearLayers();
@@ -325,40 +472,63 @@ async function renderRealStreetRoute() {
     .bindPopup(`<b>🏁 Destino:</b> ${props.destination.name}`);
   markersGroup.addLayer(destMarker);
 
-  // 3. Obtener rutas por calles reales
-  const routeData = await fetchOsrmRoute(props.origin, props.destination, props.travelMode);
-  currentStreetCoords = routeData.safePath;
-
-  emit('routeCalculated', {
-    distanceKm: (routeData.distanceMeters / 1000).toFixed(1),
-    durationMin: Math.round(routeData.durationSeconds / 60),
-    safetyScore: routeData.safetyScore ?? 94,
-    zonesAvoided: routeData.zonesAvoided ?? 2
-  });
-
-  // 4. Dibujar Ruta Alternativa (Línea discontinua)
-  const isAltActive = props.activeRoute === 'alternative';
-  const altPolyline = L.polyline(routeData.altPath, {
-    color: isAltActive ? '#D97706' : '#94A3B8',
-    weight: isAltActive ? 6 : 4,
-    dashArray: isAltActive ? null : '6, 8',
-    opacity: isAltActive ? 0.95 : 0.65
-  }).bindPopup('<b>Ruta Alternativa:</b> Recorrido secundario por calles con iluminación estándar.');
-  altRouteGroup.addLayer(altPolyline);
-
-  // 5. Dibujar Ruta Segura Recomendada con IA (Trazado continuo por calles)
-  const isSafeActive = props.activeRoute === 'safe';
-  const safePolyline = L.polyline(routeData.safePath, {
-    color: isSafeActive ? '#00A896' : '#64748B',
-    weight: isSafeActive ? 7 : 4,
-    opacity: isSafeActive ? 0.95 : 0.6
-  }).bindPopup('<b>✅ Ruta Segura IA:</b> Trazado optimizado por vías iluminadas con cámaras y patrullaje.');
-  safeRouteGroup.addLayer(safePolyline);
-
-  // Ajustar vista del mapa (si no hay un incidente enfocado explícitamente)
-  const activePolyline = isSafeActive ? safePolyline : altPolyline;
+  // Encuadrar inmediatamente Origen y Destino antes de esperar la respuesta de red
   if (!props.focusedIncident) {
-    map.fitBounds(activePolyline.getBounds(), { padding: [50, 50] });
+    try {
+      const quickBounds = L.latLngBounds([
+        [props.origin.lat, props.origin.lng],
+        [props.destination.lat, props.destination.lng]
+      ]);
+      map.fitBounds(quickBounds, { padding: [60, 60], maxZoom: 15 });
+    } catch {}
+  }
+
+  let routeData = null;
+  try {
+    // 3. Obtener rutas por calles reales
+    routeData = await fetchStreetRoute(props.origin, props.destination, props.travelMode);
+    if (seq !== renderSeq || !map) return;
+
+    currentStreetCoords = routeData.safePath;
+
+    // 4. Dibujar Ruta Alternativa (Línea discontinua)
+    const isAltActive = props.activeRoute === 'alternative';
+    const altPolyline = L.polyline(routeData.altPath, {
+      color: isAltActive ? '#D97706' : '#94A3B8',
+      weight: isAltActive ? 6 : 4,
+      dashArray: isAltActive ? null : '6, 8',
+      opacity: isAltActive ? 0.95 : 0.65
+    }).bindPopup('<b>Ruta Alternativa:</b> Recorrido secundario por calles con iluminación estándar.');
+    altRouteGroup.addLayer(altPolyline);
+
+    // 5. Dibujar Ruta Segura Recomendada con IA (Trazado continuo por calles)
+    const isSafeActive = props.activeRoute === 'safe';
+    const safePolyline = L.polyline(routeData.safePath, {
+      color: isSafeActive ? '#00A896' : '#64748B',
+      weight: isSafeActive ? 7 : 4,
+      opacity: isSafeActive ? 0.95 : 0.6
+    }).bindPopup('<b>✅ Ruta Segura IA:</b> Trazado optimizado por vías iluminadas con cámaras y patrullaje.');
+    safeRouteGroup.addLayer(safePolyline);
+
+    // Ajustar vista del mapa cubriendo pines y ruta completa
+    const activePolyline = isSafeActive ? safePolyline : altPolyline;
+    if (!props.focusedIncident && map) {
+      const fullBounds = activePolyline.getBounds();
+      fullBounds.extend([props.origin.lat, props.origin.lng]);
+      fullBounds.extend([props.destination.lat, props.destination.lng]);
+      map.fitBounds(fullBounds, { padding: [55, 55] });
+    }
+  } finally {
+    if (seq === renderSeq && map) {
+      const fallbackInfo = routeData || buildDynamicFallbackRoute(props.origin, props.destination, props.travelMode);
+      emit('routeCalculated', {
+        distanceKm: (fallbackInfo.distanceMeters / 1000).toFixed(1),
+        durationMin: Math.max(1, Math.round(fallbackInfo.durationSeconds / 60)),
+        safetyScore: fallbackInfo.safetyScore ?? 94,
+        zonesAvoided: fallbackInfo.zonesAvoided ?? 2,
+        source: fallbackInfo.source || 'fallback'
+      });
+    }
   }
 }
 
@@ -529,6 +699,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  renderSeq++;
   stopNavigationSimulation();
   if (map) {
     map.remove();
